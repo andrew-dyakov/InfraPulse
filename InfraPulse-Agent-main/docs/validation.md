@@ -1,0 +1,488 @@
+# Результаты проверок InfraPulse Agent
+
+## Завершённая проверка P0
+
+Дата: 2026-10-04. Проверенный SDK: `go1.27.1 windows/amd64`. Проверка runtime выполнена отдельно в WSL Linux amd64, kernel `6.18.33.2-microsoft-standard-WSL2`. Приведённые результаты относятся к реализации P0; последующие изменения README, документации и Git-исключений не изменяли Go-код, protobuf, зависимости или runtime-конфигурацию. Полный набор Go/runtime проверок после этих документационных изменений повторно не запускался.
+
+## Реальный Linux end-to-end
+
+Agent и Mock Controller собраны для `linux/amd64` с `CGO_ENABLED=0` и запущены на loopback `127.0.0.1:19443`. Использовались explicit development mode, local collection, fast interval 3s, heartbeat 2s и inventory 30s. Telemetry не генерировалась Simulator.
+
+| Проверка | Результат |
+|---|---|
+| AgentHello | Реальный Linux hostname/kernel/architecture/boot identity; driver `local-linux` |
+| Fast telemetry | 8 samples, UTC observedAt от 09:50:29.651Z до 09:50:50.650Z; интервалы приблизительно 3s |
+| CPU | Первый utilization отсутствует; затем 7 delta samples; 12 logical CPUs |
+| RAM | Реальный total 16,647,843,840 bytes; available/used/free/swap получены из procfs |
+| Interfaces | 2 реальных interfaces; counters/sysfs metadata/IP addresses |
+| Traffic rates | 7 samples с derived rates после первого baseline |
+| Heartbeat / inventory | 11 heartbeat, 1 inventory update |
+| Typed command | Mock отправил `interface.disable` для `eth-test`; два `CommandResult`: `rejected`, `policy_denied`, `changed=false` |
+| Outage / reconnect | Mock остановлен SIGTERM, Agent продолжил работу; 5 retries с jitter/backoff, затем восстановил connection после старта Mock |
+| Identity | Agent ID и session ID совпали до и после reconnect в рамках одного запуска |
+| Shutdown | Agent и оба экземпляра Mock завершились после SIGTERM с exit code 0 |
+
+Retry delays этой проверки: примерно 197ms, 217ms, 698ms, 812ms, 1943ms при configured initial=200ms и max=2s. Параллельный scheduler продолжал собирать samples при недоступном controller. Проверка не доказывает durable delivery: P0 outbox остаётся volatile/best effort.
+
+Временные артефакты проверки не включены в репозиторий.
+
+## Linux collector tests и cross-build
+
+Обычные tests используют isolated procfs/sysfs fixtures и не требуют Linux, root или сетевого оборудования. Проверены CPU guest accounting/delta/reset/reboot, memory available/fallback/overflow, interface mapping, missing optional metadata, malformed sources, resource limits, cancellation и concurrent collection. `gofmt`, package tests и `go vet ./internal/platform/...` прошли.
+
+Integration binary собран командой `go test -c -tags=integration -o .cache/linux-platform-tests ./internal/platform/linux` для Linux amd64 и выполнен в WSL. `TestRealLinuxCollector` и все fixture tests прошли на реальных `/proc`, `/sys` и interface addresses. Integration test не требует root:
+
+```sh
+go test -tags=integration ./internal/platform/linux
+```
+
+Финальная сборка через `scripts/build.ps1 -Cross` с выбранным Go SDK успешно собрала полный Agent с CGO disabled для пяти architectures. Отдельно успешно собраны полные Mock Controller binaries для amd64 и arm64. Это builds всех runtime dependencies, а не только platform packages. Бинарные артефакты не включены в репозиторий:
+
+| Binary | Target | Размер, bytes |
+|---|---|---:|
+| infrapulse-agent-linux-amd64 | linux/amd64 | 19,048,010 |
+| infrapulse-agent-linux-arm64 | linux/arm64 | 17,846,356 |
+| infrapulse-agent-linux-arm | linux/arm | 18,035,999 |
+| infrapulse-agent-linux-mips | linux/mips | 19,684,136 |
+| infrapulse-agent-linux-mipsle | linux/mipsle | 19,684,092 |
+| infrapulse-mock-controller-linux-amd64 | linux/amd64 | 18,255,279 |
+| infrapulse-mock-controller-linux-arm64 | linux/arm64 | 17,120,913 |
+
+Размеры относятся к обычной сборке без stripping; они могут изменяться после правок. `go version -m` подтверждает Go 1.27.1 и CGO_ENABLED=0. Проверенный ARM build использует GOARM=7, MIPS builds — GOMIPS=hardfloat. Для конкретного устройства требуется подобрать CPU/float target; compiled hardfloat binary нельзя автоматически считать подходящим для любого OpenWrt маршрутизатора.
+
+Agent/Mock runtime этой проверки — Linux amd64. Cross-build дополнительных architectures подтверждает компиляцию, но не поддержку конкретной OpenWrt firmware, наличие CA store, доступность native interfaces или приемлемое RAM/flash потребление. Native OpenWrt adapter остаётся P2. После переработки README повторно проверены все его относительные ссылки: указанные файлы существуют.
+
+## Race detector на Windows
+
+Первоначальный SDK запускал tests с CGO disabled. Для race probe получен portable [официальный LLVM MinGW release 20260922](https://github.com/mstorsjo/llvm-mingw/releases/tag/20260922), asset `llvm-mingw-20260922-ucrt-x86_64.zip`, LLVM 23.1.2. Архив расположен только в ignored `.tools`; системная установка и постоянное изменение PATH не выполнялись. Published GitHub SHA256 проверен:
+
+```text
+e3ad77d117a4bea19a7a3b333341824d79a5a371004a10e25b8504e7b3047666
+```
+
+Compiler возвращает полный путь `libsynchronization.a`, соответствуя [требованиям Go race detector на Windows](https://go.dev/doc/articles/race_detector). Первоначальный platform probe и финальный **`go test -race ./...` прошли** с exit code 0, включая Agent end-to-end и transport mTLS tests. Проверка выполнена для Windows amd64 с `CGO_ENABLED=1` и `CC`, указывающим на подготовленный C compiler.
+
+Race detector проверяет только выполненные paths. Linux runtime integration и Windows race tests дополняют друг друга; один запуск не доказывает отсутствие любых будущих races или корректность ещё не реализованных drivers.
+
+## Финальные quality gates
+
+После завершения всех P0 изменений успешно выполнены:
+
+- `gofmt -l` по всем Go sources: список пуст;
+- `go build ./...`, `go vet ./...`, `go test ./...`;
+- `go test -race ./...` с portable compiler;
+- `go mod verify`: all modules verified;
+- CLI `version`, `validate-config` для обоих example YAML и безопасный `diagnostics`;
+- повторная protobuf generation: SHA256 обоих generated sources не изменился.
+
+Обычная suite проверяет config/defaults/strict YAML/resource limits, identity persistence/corruption/concurrent creation, scheduler timeout/non-overlap/error isolation, bounded queue/priority/results retention, counter reset/rates, typed validation/capability/policy/protection и sanitizer. Transport tests проверяют protobuf presence/roundtrips/malformed inputs, TCP bidi, cancellation и mTLS positive/negative cases (CA/SAN/client certificates).
+
+Agent tests используют локальный TCP Mock и test-only fixtures с source=simulated: hello/inventory/telemetry/rates/heartbeat/typed rejection, Controller restart с reconnect, offline queue bounds, slow-reader backpressure и graceful shutdown. Они не требуют real network equipment, root или внешнего Controller.
+
+## Что не проверялось этим demo
+
+Remote SNMP/RouterOS, шесть vendor profiles, LLDP/topology, native OpenWrt, logs/auditd, services/firewall actions, SIP/PBX statistics и Simulator не реализованы в P0. Поэтому эта проверка подтверждает foundation: реальные Linux measurements, outbound stream, typed rejection, intervals, reconnect и shutdown. Она не является подтверждением полного hackathon E2E с remote equipment.
+
+## Проверка P1 — 2026-10-04
+
+SDK: `go1.27.1 windows/amd64`. P1 продолжает существующий P0; Git history и
+коммиты не изменялись. Обычные tests используют fixtures и локальные UDP/HTTPS/
+gRPC servers. Реальное сетевое оборудование не использовалось.
+
+После завершения реализации и исправлений финального review прошли:
+
+- `gofmt -w` и `gofmt -l` по всем Go sources: список неформатированных файлов пуст;
+- `go build ./...`, `go vet ./...`, `go test ./...`;
+- `go test -race ./...` на Windows amd64 с `CGO_ENABLED=1` и подготовленным
+  LLVM MinGW compiler из ignored `.tools`;
+- `go mod verify`: `all modules verified`; `go mod tidy` выполнен;
+- CLI `version` и `validate-config` для всех трёх example YAML;
+- generation через `scripts/generate-proto.ps1`: SHA256 обоих generated sources
+  остались неизменными при повторном запуске;
+- проверка относительных ссылок README/docs и `git diff --check`.
+
+GoSNMP закреплён как direct dependency `github.com/gosnmp/gosnmp v1.45.0`.
+Runtime dependencies остаются pure Go. Generated hashes:
+
+```text
+agent.pb.go:      1A6277883A51221770D273D941E0949B036DBC1095325C215E209017E364D8CB
+agent_grpc.pb.go: AC213C387B28E787A7793438C46341276EF6F6E6CB1B05CFCF18A8F667348FA2
+```
+
+### Unit / fixture / protocol tests
+
+| Блок | Реально проверенные сценарии |
+|---|---|
+| Config / credentials | Strict references/limits, environment rotation/cancellation, credential JSON/fmt/error redaction |
+| Registry | Bounded workers, exclusion/cancellation, unknown/online/offline после трёх connectivity failures, unsupported OID, backpressure, успешный medium при ошибке fast, сохранение slow inventory |
+| SNMP adapter | Actual UDP Get/GetNext/Walk/BulkWalk, packet errors, NoSuchObject/Instance, retries, timeout/cancellation/Close, OID consistency и response/request limits |
+| SNMP mapping | SYSTEM/ENTITY/chassis ambiguity, IF/IF-X HC/fallback/presence, missing/malformed values, vendor evidence, fast batched Get и slow discovery/metadata refresh |
+| Rates | First sample, actual elapsed, zero/absent counters, 64-bit precision, reset/reboot/identity/discontinuity, conservative Counter32 wrap и unknown-width aggregates |
+| LLDP / topology | Local port 7 ≠ ifIndex 42, name/MAC mapping, ambiguous/unresolved ports, raw subtypes, multiple/unknown neighbors, churn, partial/failed/complete-empty, timeout/expiry, bounded LRU, ARP rejected |
+| RouterOS HTTPS | Authentication/rotation, CA/SAN verification, fixed endpoints и canonical `*` IDs, redirects/errors/JSON/limits, timeout/cancellation |
+| RouterOS mapping | Identity/resource/RouterBOARD, interfaces/counters/IP cache, medium/slow separation, LLDP/CDP/MNDP/unknown neighbor evidence и bounded expansion |
+| Commands | Target/age/deadline/capability/policy, canonical ID/name/MAC formats и bridge/bond/VLAN protection, permission revoke, identity changes, bounded dedup/result reserve |
+| Mutations | Enable/disable/no-op/readback, timeout verified/uncertain, malformed/oversized/HTTP500 после PATCH, definitive rejection и cancellation после отправки |
+| Wire / Mock | P0 field numbers, topology=14, presence/width/raw bytes/evidence/components/verification, malformed payloads и реальный bidirectional gRPC topology JSON |
+
+### Agent ↔ Mock E2E с remote fixtures
+
+`TestAgentSNMPUDPTopologyRatesOfflineRecovery` использует реальный GoSNMP UDP
+exchange с локальным server. Проверены ENTITY model/serial, HC counters/rates,
+LLDP mapping и доставка TopologyUpdate, outage/offline/recovery, public
+`ProbeDevice`, отсутствие community в wire/diagnostics.
+
+`TestAgentRouterOSRemoteStreamingMutationsAndProtection` использует локальный
+HTTPS server с test CA и реальный Agent/Mock gRPC stream. Проверены interfaces/
+rates/neighbors, typed disable/enable с verification, replay idempotency key
+после Controller reconnect без второго PATCH, protected canonical management
+`.id` и отсутствие password в diagnostics.
+`TestRemoteTimeoutDoesNotBlockLocalCollectionAndRecovers` подтвердил local
+collection при remote timeout и online recovery.
+`TestFullOutboxRejectsCommandBeforeWrite` подтвердил отсутствие PATCH без
+резерва для CommandResult.
+
+Эти E2E прошли на Windows в обычной suite и с race detector. Полный test binary
+`internal/agent` также собран с `CGO_ENABLED=0` для Linux amd64 и выполнен в WSL:
+
+```powershell
+$env:CGO_ENABLED = '0'
+$env:GOOS = 'linux'
+$env:GOARCH = 'amd64'
+go test -c -o bin/agent-p1-linux-tests ./internal/agent
+wsl --distribution docker-desktop --exec /mnt/host/c/Users/kiril/GolandProjects/InfraPulseAgent/bin/agent-p1-linux-tests
+```
+
+Linux suite завершилась `PASS`, exit code 0. Она включает P0 Agent tests и P1
+remote E2E, использует fixture local platform и реальные protocol exchanges
+с test devices. Это Linux amd64 runtime проверенных remote paths; повторный
+live сбор `/proc`/`/sys` P1 этим запуском не заявляется. Docker engine и внешнее
+оборудование для tests не требовались.
+
+### Cross-builds P1
+
+После финальных runtime изменений с `CGO_ENABLED=0` успешно собраны:
+
+| Binary | Targets |
+|---|---|
+| Agent | linux/amd64, linux/arm64, linux/arm (`GOARM=7`), linux/mips и linux/mipsle (`GOMIPS=hardfloat`) |
+| Mock Controller | linux/amd64, linux/arm64 |
+
+Команды: `go build -o bin/<target> ./cmd/<component>` с отдельными GOOS/GOARCH.
+Binary/cache/compiler/test CA artifacts не включены в Git. Runtime остальных
+architectures и OpenWrt firmware не проверялся; cross-build не подтверждает
+hardware compatibility или приемлемое RAM/flash потребление.
+
+### Существенные ограничения P1
+
+- Hardware/vendor tests не запускались; matrix отражает fixtures/test servers.
+- SNMP только v2c read-only, community не шифруется. Шесть полноценных vendor
+  profiles и SNMPv3 остаются вне P1.
+- sysUpTime относится к management subsystem. Новые interfaces обнаруживаются
+  на slow inventory; max_rows ограничивает raw varbinds и normalized rows,
+  поэтому число допустимых interfaces меньше размера полного walk в varbinds.
+- Неоднозначные Counter32 и unknown-width aggregate rates отсутствуют;
+  unavailable не считается измеренным нулём.
+- Neighbor expiry — явная collector assumption; unresolved evidence остаётся
+  unresolved, global reconciliation принадлежит будущему Backend.
+- RouterOS writes требуют доступных local user/group permissions. Dependency
+  protection консервативна, management interfaces задаются оператором явно.
+- Outbox, result reservations, topology history и dedup volatile. Commands
+  требуют max_message_bytes ≥ 4096; без резерва запись не выполняется.
+  Durable ACK/journal/exactly-once/rollback отсутствуют.
+- P2/P3, Backend, Web UI, LLM и Simulator не добавлялись.
+
+## Проверка P2 — 2026-10-05
+
+SDK: `go1.27.1 windows/amd64`, module `InfraPulseAgent`, Go 1.27.
+Финальные проверки выполнены после review и исправлений logs identity,
+sanitizer, SIP parser и Simulator stream/scenario lifecycle. P0/P1 tests
+сохранены. Коммиты, индекс и Git history не изменялись.
+
+### Финальные quality gates
+
+| Проверка | Фактический результат |
+|---|---|
+| `gofmt -w` и `gofmt -l` всех Go sources | PASS; список неформатированных файлов пуст |
+| `go build ./...` | PASS, Windows amd64, CGO disabled |
+| `go vet ./...` | PASS |
+| `go test ./...` | PASS; fixtures и локальные protocol servers |
+| `go test -race ./...` | PASS, Windows amd64, `CGO_ENABLED=1`, portable LLVM MinGW compiler |
+| `go mod verify` | `all modules verified` |
+| `scripts/build.ps1` | Собраны Agent, Mock Controller и отдельный Simulator |
+| CLI `validate-config` | Все пять example YAML прошли |
+| Protobuf regeneration | Повторный `scripts/generate-proto.ps1` сохранил SHA256 generated sources |
+| Production dependencies | `go list -deps ./cmd/infrapulse-agent` не содержит `internal/simulator` |
+| Документация и Git diff | Относительные Markdown links всех 12 README/docs файлов и `git diff --check` прошли |
+
+`golang.org/x/sys v0.47.0` используется напрямую для file identity; версия
+существовавшей зависимости не изменена. Runtime builds не требуют CGO.
+Обычная suite не использует root, Internet, внешний Controller/PBX или
+сетевое оборудование. Live Linux tests отделены tag `integration`.
+
+Generated hashes:
+
+```text
+agent.pb.go:      A9A9B840B3AB2849DB0B6DBC7F6C328ED54F06D8282E30C60AAFFFCE601FD9E3
+agent_grpc.pb.go: AC213C387B28E787A7793438C46341276EF6F6E6CB1B05CFCF18A8F667348FA2
+```
+
+P0/P1 field numbers сохранены. Проверены новые `logs=15`, `telephony=17`,
+inventory extensions и optional zero/false presence после настоящей protobuf
+serialization. Generated sources получены pinned script, а не ручным изменением.
+
+### Unit / fixture / regression coverage
+
+| Блок | Реально выполненные проверки |
+|---|---|
+| OpenWrt | Release evidence/detection, board/model, Linux reuse/fallback, netifd networks, procd instances и boot symlink, UCI zones/rules/redirects, missing ubus, malformed/partial/bounded responses, timeout/cancellation и wire roundtrip |
+| Шесть profiles | Cisco/Huawei/MikroTik/Juniper/Eltex/QTECH PEN registry fixtures: positive/negative, OID arc boundaries, missing/malformed/unknown product, standard Generic fallback и отсутствие ложной capability |
+| File pipeline | Append, incomplete/empty file, restart, rename/new file, copytruncate/regrowth, truncate, delete/recreate, identity change/inode reuse, rapid rotation/gap/limits, oversized line, JSON expansion, malformed UTF-8, permissions через injected error, burst и cancellation |
+| Cursor semantics | Corrupted state fail-closed, membership/anchor validation, rejected admission, first rejected file после rotation/restart, persistence failure blocking/replay и отсутствие durable RAM delivery |
+| Syslog/audit | RFC5424/BSD/rsyslog parsing, uncertain timestamps, malformed/duplicate audit fields, optional UID/AUID/PID/success, exact bounded EventID correlation и sanitized raw records |
+| Sanitizer | Configured community/password values, Authorization Bearer/Basic, known secret fields, multiline PEM через restart/rotation, короткие/overlapping secrets, marker-prefix credentials, idempotence и post-sanitization batch bounds |
+| SIP UDP/TCP | 200/202, 401/407, 404, 503, timeout, malformed response, cancellation, latency, failure threshold/recovery/transitions, UDP retry, transaction matching, TCP framing/provisional/body/truncation, CRLF/folded headers и strict Content-Length |
+| Simulator | Все 12 scenarios и `all`, deterministic seed/trends, wire markers, limits, topology events по snapshot differences, offline LastSeen, JSON/controller CLI, имя 128 bytes, reconnect/cancellation и bounded peer EOF drain |
+| Agent / outbox | Logs/audit/SIP gRPC streaming, cursor restart, source/service/telephony transitions, diagnostics/redaction, heartbeat recovery, log storm telemetry isolation и dropped_logs |
+| P1 regression | SNMP/ENTITY/IF/LLDP/rates, RouterOS HTTPS enable/disable/protection/readback, remote timeout isolation, result reserve и Agent remote E2E |
+
+OpenWrt fixtures построены по официальным implementation schemas;
+vendor fixtures — по подтверждённому IANA registry. Test board/address/PID/product
+values не являются captures оборудования. Ни один из шести profiles не получил
+vendor-specific health OID или автоматическую capability.
+
+### Linux runtime и Agent ↔ Mock E2E
+
+Среда: WSL `docker-desktop`, Linux amd64,
+kernel `6.18.33.2-microsoft-standard-WSL2`. Docker engine не запускался.
+Go/C compiler внутри WSL не требуется: test binaries собраны с `CGO_ENABLED=0`
+в Windows и выполнены в Linux. После последнего code freeze прошли полные suites:
+
+- `internal/platform/linux` с tag `integration`: реальные `/proc`, `/sys`,
+  CPU/RAM/interfaces/addresses и все Linux fixtures;
+- `internal/logs`: реальный Linux file I/O, cursor persistence/restart,
+  rotation/truncate/delete/recreate и statx birth time regression;
+- `internal/telephony`: оба транспорта с локальными SIP servers;
+- `internal/platform/openwrt`: schema fixtures, включая реальную Linux symlink;
+- `internal/agent` с tag `integration`: 15 tests, включая P0/P1 remote E2E;
+- `internal/simulator`: scenarios/trends и настоящий TCP gRPC Mock stream.
+
+Сборка и запуск выполнялись в соответствующем package directory, например:
+
+```powershell
+$env:CGO_ENABLED = '0'
+$env:GOOS = 'linux'
+$env:GOARCH = 'amd64'
+go test -c -tags=integration -o bin/agent-p2-linux-tests ./internal/agent
+wsl --distribution docker-desktop --cd /mnt/host/c/Users/kiril/GolandProjects/InfraPulseAgent/internal/agent --exec /mnt/host/c/Users/kiril/GolandProjects/InfraPulseAgent/bin/agent-p2-linux-tests '-test.v=true' '-test.count=1'
+```
+
+`TestLiveLinuxLogsTelemetrySIPAndRotation` использовал реальный Linux collector,
+temp log file, rename/new file, локальный UDP SIP fixture и настоящий Agent/Mock
+gRPC stream. `TestAgentCursorRestartOverGRPC` подтвердил продолжение read position
+после нового запуска Agent; `TestAgentLogsAuditTelephonyStreamingAndRestart`
+проверил audit fixture, redaction, SIP outage/recovery и rotation delivery.
+`TestLogStormPreservesTelemetry` подтвердил изоляцию telemetry от log burst.
+Cancellation/graceful shutdown paths прошли. Это Linux runtime file pipeline,
+но не проверка production rsyslog/auditd daemon или внешнего PBX.
+
+### Simulator CLI ↔ Mock отдельными процессами
+
+После финальной сборки Windows amd64 запущены два отдельных executables на
+loopback: Mock Controller и `infrapulse-simulator --scenario all --duration 500ms
+--interval 50ms --seed 42 --devices 2 --output controller`. Config name имел
+128 bytes. Simulator завершился с exit code 0; число envelopes совпало с
+отдельным JSON CLI run того же scenario: **76 из 76**.
+
+| Payload | Получено |
+|---|---:|
+| Hello | 1 |
+| Inventory | 10 |
+| Telemetry | 17 |
+| Topology | 20 |
+| Logs | 10 batches, включая 3 audit records |
+| Telephony | 10 |
+| Events | 8 batches |
+
+Проверены explicit simulated markers. Final stream использует CloseSend и
+bounded ожидание peer EOF; regression с замедленным Mock подтверждает получение
+последних low-priority logs/telemetry. Это graceful transport completion,
+не application ACK и не durable delivery. Mock process остановлен после проверки;
+его graceful signal shutdown этим Windows CLI запуском не заявляется.
+
+### Cross-builds и binary size P2
+
+После последних runtime изменений с `CGO_ENABLED=0` собран полный Agent:
+
+| Target | Размер обычного binary, bytes |
+|---|---:|
+| linux/amd64 | 21,544,795 |
+| linux/arm64 | 20,113,003 |
+| linux/arm, GOARM=7 | 20,331,204 |
+| linux/mips, GOMIPS=hardfloat | 22,256,727 |
+| linux/mipsle, GOMIPS=hardfloat | 22,256,327 |
+
+Дополнительно собраны Linux amd64 binaries с `-ldflags '-s -w'`:
+Agent — 14,782,624 bytes, Mock — 12,660,896 bytes,
+Simulator — 13,111,456 bytes. Размеры относятся к этому build и не доказывают
+приемлемое потребление RAM/flash конкретного OpenWrt устройства.
+Simulator не включён в Agent. Binaries, test outputs, compiler/cache, identity,
+runtime cursors и временные configs остаются ignored artifacts.
+
+### Фактические ограничения и непроверенные среды
+
+- OpenWrt runtime/hardware **unverified**: доступная WSL среда не содержит
+  `/etc/openwrt_release` и `/bin/ubus`. Startup, native ubus/fw4, gRPC, shutdown
+  и memory consumption на настоящей firmware не проверялись.
+- Cisco/Huawei/MikroTik/Juniper/Eltex/QTECH hardware **не проверено**.
+  Profiles — detection-only; Generic compatibility требует standard MIB
+  availability. RouterOS fixture не является MikroTik hardware validation.
+- SIP только unauthenticated OPTIONS UDP/TCP, без TLS/REGISTER/media.
+  Реальные PBX и production rsyslog/auditd deployments не использовались.
+- Firewall inventory — configured UCI, не active nftables evidence; rpcd UCI
+  object может быть unavailable. Service/firewall mutations отсутствуют.
+- Cursor после RAM admission не обеспечивает delivery. Eviction/Send failure/
+  crash могут терять logs; persistence failure допускает replay. Без statx
+  birth time невозможно отличить equal-content inode reuse; snapshot reads
+  не гарантируют обнаружение идентичного overwrite или уже удалённой rotation.
+- Sanitizer ограничен известными patterns/values, audit correlation — batch;
+  universal anonymization и SIEM/AI inference не реализованы.
+- Windows LocalPlatform, SNMPv3, durable outbox/application ACK/enrollment/
+  execution journal/rollback и прочие P3 функции не добавлены.
+
+## P3 — надёжность и безопасность, 2026-10-05
+
+Этот раздел описывает текущий P3; предыдущие P0/P1/P2 записи оставлены как
+исторические результаты соответствующего этапа. Windows LocalPlatform сознательно
+перенесён в post-MVP/backlog и не является критерием готовности P3. Commit/push
+не выполнялись, runtime artifacts не входят в Git.
+
+### Toolchain и общая regression
+
+Windows amd64, Go `go1.27.1`; production cross-builds используют `CGO_ENABLED=0`.
+Race detector выполнен с portable LLVM-MinGW из ignored `.tools`, без runtime
+зависимости production Agent от C compiler.
+
+Прошли:
+
+```text
+gofmt всех Go sources api/cmd/internal
+go build ./...
+go vet ./...
+go test ./...
+go test -race ./...
+go mod verify
+go test -tags=integration ./internal/queue ./internal/commands
+scripts/build.ps1
+scripts/build.ps1 -Cross
+```
+
+Обычная suite использует только local files/servers, не требует hardware,
+Internet, root, PBX, production CA или secrets. Crash tests выделены tag
+`integration`; это завершение/kill test subprocess, не power-loss испытания.
+Generated protobuf повторно получены pinned `generate-proto.ps1`; SHA-256 до
+и после повторной генерации совпал. Старые field numbers сохранены. Все семь
+example configs прошли CLI `validate-config`. Relative Markdown links и
+`git diff --check` проверены.
+
+### Unit / fixture / safety coverage
+
+| Блок | Проверенный результат |
+|---|---|
+| SNMP v3 | Local UDP USM engine discovery/reconnect, authPriv/authNoPriv, modern/explicit legacy algorithms, wrong user/auth/privacy secret, unsupported algorithm, downgrade/malformed response, timeout/cancellation и redaction; SNMPv2 mappings/rates/LLDP regression |
+| Durable outbox | Synced admission, stable IDs/restart/replay, duplicate/conflicting IDs, leased Send, delete after ACK, duplicate/unknown ACK, cancellation/timeout, ordering/priorities, protected result reservation, deterministic eviction/retention и hard physical file cap |
+| Corruption/storage | Checksum/metadata/schema/index validation, partial/truncated DB, preserved corrupted state, reduced config limits, invalid path/closed storage; journal ENOSPC/EROFS/permission fault fixtures сохраняют state и запрещают mutation |
+| Agent ↔ Mock | Actual loopback gRPC ACK/replay, Agent restart, Controller restart, negotiation, explicit legacy reject/send fallback и continued delivery при очереди меньше pending journal; corrupted journal не прерывает ACK telemetry |
+| Journal/results | Persistent admission/future result capacity, dedup after restart, historical result при disabled/expired request и persistent alias binding, result pending ACK/recovered delivery, reserved→rejected и executing→uncertain; автоматического повторения mutation нет |
+| Snapshot/rollback | Local HTTPS RouterOS fixture: snapshot before PATCH, restart persistence, verified rollback, wrong owner/resource, stale/expired/version-conflicting/superseded snapshot, protected aliases, failed/uncertain write, safe readback и duplicate command |
+| Enrollment/PKI | Local ECDSA key/CSR, enrollment/restart, invalid/expired/reused/wrong-Agent token, wrong CA/key/identity/EKU, expiry, malformed/oversized response, timeout/cancellation, atomic storage fault, renewal success/failure и сохранение старого credential |
+| PKI E2E | Настоящий Agent.Run ↔ verified mTLS Mock: issued certificate, rejected claimed identity mismatch, rotation/reconnect/restart с новым serial |
+| SIP | UDP/TCP regression; verified TLS OPTIONS, CA/SNI/server name/expiry failure, framing/timeout/cancellation и health recovery |
+| Linux/OpenWrt | Missing/invalid optional fields, disappearing interface metadata availability, large interface count, CPU/rate reset regression; missing ubus/RPC/partial/malformed responses и service/firewall changes recovery fixtures |
+| P0/P1/P2 | Scheduler, transport cancellation, generic SNMP/RouterOS, policy/protection, LLDP/topology, logs/audit/cursors, six profiles и Simulator scenarios/trends/Mock streaming |
+
+### Process crash и resource bounds
+
+Queue subprocess exits проверены после durable enqueue, Send lease и persisted
+ACK. Linux повтор: **100 циклов / 300 phase cases PASS**, stable pending ID
+сохраняется, acknowledged record отсутствует после reopen. Journal subprocess
+tests проверяют reserved, pre-write, external mutation marker, verification,
+result persistence, ACK и partial staging write; внешний marker — fixture,
+не RouterOS hardware. Linux journal stress: **20 циклов / 140 phase cases PASS**.
+
+При первом Linux повторе выявлен редкий startup `bolt.Open` lock timeout 100ms
+после child exit. Причина воспроизведена в isolated ignored diagnostic copy;
+production bounded wait увеличен до 1s и проверен указанным stress run.
+Mutation retries этим не вводятся.
+
+Windows development suite выявила отдельный fixture cleanup flake: NTFS после
+atomic replacement временно перечислял уже исчезнувший `SAFETY-STATE.JSON.tmp`.
+Test helpers делают bounded retry только для исчезнувших/delete-pending entries
+в собственном TempDir; реальные leftover files/handles остаются ошибкой. После
+исправления прошли commands integration **20 повторов** и Agent/RouterOS race
+**3 повтора**. Production/Linux код этим изменением не затронут.
+
+Отдельный Linux queue resource test выполнил **480 reconnect resets,
+320 admissions/ACK**: messages/bytes/in-flight не превышают config, после ACK
+очередь пуста, max physical file **65 536 bytes**, goroutines **2 → 2**.
+Это small fixture workload, не benchmark OpenWrt flash/RAM/CPU или proof фиксированного
+RSS mmap. Journal/snapshot retention, aliases, response/batch sizes и worker/backlog
+limits проверены tests; certificate retry cadence bounded, telemetry `NoSync`
+не используется. Hardware flash wear/power-loss не проверены.
+
+### Linux runtime
+
+Среда — WSL `docker-desktop`, kernel
+`6.18.33.2-microsoft-standard-WSL2`, Linux amd64, `/etc/os-release` Docker Desktop,
+uid 0; test state в `/tmp` на ext-family filesystem. Это не constrained OpenWrt.
+Docker engine не запускался, SDK/C compiler внутри WSL не устанавливались.
+
+CGO0 Linux test binaries собраны Go 1.27.1 в Windows и выполнены в соответствующих
+package directories через:
+
+```text
+wsl.exe -d docker-desktop --cd <package-directory> -- <test-binary> -test.v -test.timeout=120s
+```
+
+Прошли полные Linux suites: `platform/linux` (integration), `logs`, `queue`
+(integration), `commands` (integration), `protocol/snmp`, `driver/routeros`,
+`pki`, `platform/openwrt`, `agent` (integration), `simulator`, `telephony`,
+`transport/grpc`. Helper journal crash process ожидаемо skipped в parent,
+реальные child stages выполнены. Real `/proc`, `/sys`, addresses, Linux filesystem,
+log rotation/cursor restart и Agent/Mock stream проверены. Сетевые устройства,
+SIP/PBX и enrollment CA responses — local fixtures. Запуск как root не доказывает
+доступность источников у непривилегированного production service user.
+
+### Cross-build matrix
+
+| Executable | CGO0 Linux targets |
+|---|---|
+| Agent | amd64, arm64, arm (`GOARM=7`), mips/mipsle (`GOMIPS=hardfloat`) |
+| Mock Controller | amd64, arm64 |
+| Simulator | amd64, arm64 |
+| Mock Enrollment | amd64, arm64 |
+
+Windows amd64 development executables также собраны; это не Windows LocalPlatform
+runtime support. Binaries/test outputs остаются ignored. Cross-build не доказывает
+приемлемый RAM/flash budget конкретного OpenWrt устройства.
+
+### Пределы подтверждения
+
+- **Fixture verified:** SNMPv3 USM, RouterOS snapshots/rollback, verified SIP TLS,
+  enrollment/rotation, journal/storage faults, OpenWrt schemas, six vendor profiles.
+- **Runtime verified:** Linux amd64 в указанной WSL среде; file/proc/sys I/O,
+  queue/journal process crashes, actual loopback gRPC/UDP/HTTPS/TLS fixtures.
+- **Hardware verified:** сетевого оборудования нет; реальных OpenWrt firmware,
+  MikroTik/switch/PBX, flash endurance и power-loss tests не выполнялось.
+- Astra Linux, ALT Linux, RED OS runtime **unverified**. Compatibility оценена
+  по generic Linux interfaces; Ubuntu/Debian/WSL не выданы за эти дистрибутивы.
+- Vendor-specific health OID не добавлены. Eltex/QTECH и остальные profiles
+  сохраняют standard Generic fallback без выдуманных mappings.
+- SIP Digest/REGISTER/media, NETCONF/gNMI deferred; production Backend/CA,
+  revocation/CA rollover, HSM/TPM/encryption и container runtime validation отсутствуют.
+- Delivery — at-least-once retained messages, с explicit retention/eviction loss;
+  memory/legacy send fallback — best effort. Journal retention ограничивает dedup
+  horizon, remote PATCH не входит в atomic transaction Agent storage.
+- Mock enrollment one-time token state in-memory; expired cert требует operator
+  recovery. Filesystem sync guarantees и доступность persistent Agent identity
+  остаются deployment prerequisites.
